@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import re
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
@@ -246,10 +248,335 @@ def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_ENV_TEMPLATE_NAMES = (".env.example", ".env.sample", ".env.template")
+_ENV_DECL_RE = re.compile(r"^\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_SYSTEM_ENV_VARS = frozenset(
+    {
+        "ALL_PROXY",
+        "APPDATA",
+        "BUILD_ID",
+        "BUILD_NUMBER",
+        "CI",
+        "COLORTERM",
+        "COLUMNS",
+        "COMSPEC",
+        "CONDA_PREFIX",
+        "CONTINUOUS_INTEGRATION",
+        "CURL_CA_BUNDLE",
+        "DEBIAN_FRONTEND",
+        "DISPLAY",
+        "EDITOR",
+        "FORCE_COLOR",
+        "HOME",
+        "HOSTNAME",
+        "HOSTTYPE",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LINES",
+        "LOCALAPPDATA",
+        "LOGNAME",
+        "NO_COLOR",
+        "NO_PROXY",
+        "OLDPWD",
+        "OS",
+        "PAGER",
+        "PATH",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PWD",
+        "PYTEST_CURRENT_TEST",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONHOME",
+        "PYTHONIOENCODING",
+        "PYTHONPATH",
+        "PYTHONUNBUFFERED",
+        "PYTHONUTF8",
+        "REQUESTS_CA_BUNDLE",
+        "RUNNER_ARCH",
+        "RUNNER_OS",
+        "RUNNER_TEMP",
+        "RUNNER_TOOL_CACHE",
+        "RUNNER_WORKSPACE",
+        "SHELL",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TERM",
+        "TF_BUILD",
+        "TMP",
+        "TMPDIR",
+        "TZ",
+        "USER",
+        "USERNAME",
+        "USERPROFILE",
+        "VIRTUAL_ENV",
+        "VISUAL",
+        "WINDIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "all_proxy",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+_SYSTEM_ENV_PREFIXES = (
+    "AZURE_",
+    "BITBUCKET_",
+    "BUILDKITE_",
+    "CI_",
+    "CIRCLE_",
+    "CODEBUILD_",
+    "GITHUB_",
+    "GITLAB_",
+    "JENKINS_",
+    "NOX_",
+    "PIP_",
+    "POETRY_",
+    "PYTEST_",
+    "TOX_",
+    "TRAVIS_",
+    "UV_",
+)
+
+
+def _is_system_env_var(name: str) -> bool:
+    return name in _SYSTEM_ENV_VARS or name.startswith(_SYSTEM_ENV_PREFIXES)
+
+
+def _read_text(ctx: CheckContext, rel: str) -> str | None:
+    idx = ctx.index
+    try:
+        if idx.staged_tree is not None:
+            return idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel)
+        path = idx.root / rel
+        if path.stat().st_size > idx.config.max_file_bytes:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _env_templates_for(ctx: CheckContext, rel: str) -> list[str]:
+    """Env template files visible from `rel`'s directory up to the repository root."""
+    dirs: list[str] = []
+    cur = PurePosixPath(rel).parent
+    while True:
+        d = cur.as_posix()
+        dirs.append("" if d == "." else d)
+        if d in (".", ""):
+            break
+        cur = cur.parent
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for d in dirs:
+        for name in _ENV_TEMPLATE_NAMES:
+            candidate = f"{d}/{name}" if d else name
+            if candidate not in seen and ctx.index.has_file(candidate):
+                seen.add(candidate)
+                found.append(candidate)
+    return found
+
+
+def _parse_env_template(text: str) -> set[str]:
+    names: set[str] = set()
+    for line in text.splitlines():
+        match = _ENV_DECL_RE.match(line)
+        if match:
+            names.add(match.group(1))
+    return names
+
+
+def _environ_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Return (os module aliases, direct `os.environ` aliases) imported in `tree`."""
+    os_aliases: set[str] = set()
+    environ_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    os_aliases.add(alias.asname or "os")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+            for alias in node.names:
+                if alias.name == "environ":
+                    environ_aliases.add(alias.asname or "environ")
+    return os_aliases, environ_aliases
+
+
+def _is_environ_expr(node: ast.AST, os_aliases: set[str], environ_aliases: set[str]) -> bool:
+    if isinstance(node, ast.Name) and node.id in environ_aliases:
+        return True
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "environ"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in os_aliases
+    )
+
+
+def _guarded_env_keys(test: ast.AST, os_aliases: set[str], environ_aliases: set[str]) -> set[str]:
+    """Env var names proven present by a truthy `test` such as `"X" in os.environ`."""
+    keys: set[str] = set()
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In):
+        if (
+            isinstance(test.left, ast.Constant)
+            and isinstance(test.left.value, str)
+            and _is_environ_expr(test.comparators[0], os_aliases, environ_aliases)
+        ):
+            keys.add(test.left.value)
+    elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        for val in test.values:
+            keys.update(_guarded_env_keys(val, os_aliases, environ_aliases))
+    return keys
+
+
+def _negated_env_keys(test: ast.AST, os_aliases: set[str], environ_aliases: set[str]) -> set[str]:
+    """Env var names proven present in the `else` branch of `"X" not in os.environ`."""
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.NotIn)
+        and isinstance(test.left, ast.Constant)
+        and isinstance(test.left.value, str)
+        and _is_environ_expr(test.comparators[0], os_aliases, environ_aliases)
+    ):
+        return {test.left.value}
+    return set()
+
+
+def _catches_key_error(handlers: list[ast.ExceptHandler]) -> bool:
+    for h in handlers:
+        if h.type is None:
+            return True
+        targets = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+        for t in targets:
+            name = t.id if isinstance(t, ast.Name) else (t.attr if isinstance(t, ast.Attribute) else "")
+            if name in ("KeyError", "LookupError", "Exception", "BaseException"):
+                return True
+    return False
+
+
+def _required_environ_reads(source: str) -> list[tuple[int, str]]:
+    """Return `(line, name)` for unguarded `os.environ["NAME"]` loads in `source`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    os_aliases, environ_aliases = _environ_bindings(tree)
+    if not os_aliases and not environ_aliases:
+        return []
+
+    found: list[tuple[int, str]] = []
+
+    def visit(node: ast.AST, guarded: frozenset[str], in_keyerror_try: bool) -> None:
+        if isinstance(node, ast.Try):
+            catches = in_keyerror_try or _catches_key_error(node.handlers)
+            for stmt in node.body:
+                visit(stmt, guarded, catches)
+            for handler in node.handlers:
+                visit(handler, guarded, in_keyerror_try)
+            for stmt in node.orelse:
+                visit(stmt, guarded, in_keyerror_try)
+            for stmt in node.finalbody:
+                visit(stmt, guarded, in_keyerror_try)
+            return
+
+        if isinstance(node, ast.If):
+            visit(node.test, guarded, in_keyerror_try)
+            body_guarded = guarded | _guarded_env_keys(node.test, os_aliases, environ_aliases)
+            else_guarded = guarded | _negated_env_keys(node.test, os_aliases, environ_aliases)
+            for stmt in node.body:
+                visit(stmt, body_guarded, in_keyerror_try)
+            for stmt in node.orelse:
+                visit(stmt, else_guarded, in_keyerror_try)
+            return
+
+        if isinstance(node, ast.IfExp):
+            visit(node.test, guarded, in_keyerror_try)
+            visit(node.body, guarded | _guarded_env_keys(node.test, os_aliases, environ_aliases), in_keyerror_try)
+            visit(node.orelse, guarded | _negated_env_keys(node.test, os_aliases, environ_aliases), in_keyerror_try)
+            return
+
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Load)
+            and _is_environ_expr(node.value, os_aliases, environ_aliases)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and node.slice.value
+        ):
+            name = node.slice.value
+            if not in_keyerror_try and name not in guarded:
+                found.append((node.lineno, name))
+            return
+
+        for child in ast.iter_child_nodes(node):
+            visit(child, guarded, in_keyerror_try)
+
+    visit(tree, frozenset(), False)
+    return found
+
+
+def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
+    """WC304: a new `os.environ["X"]` lookup missing from `.env.example` / `.env.sample` / `.env.template`."""
+    template_vars_cache: dict[str, set[str]] = {}
+    for m in ctx.changed_modules():
+        if m.is_test:
+            continue
+        templates = _env_templates_for(ctx, m.path)
+        if not templates:
+            continue
+        source = _read_text(ctx, m.path)
+        if not source:
+            continue
+
+        documented: set[str] = set()
+        for rel in templates:
+            if rel not in template_vars_cache:
+                text = _read_text(ctx, rel) or ""
+                template_vars_cache[rel] = _parse_env_template(text)
+            documented.update(template_vars_cache[rel])
+
+        base_src = ctx.changes.base_sources.get(m.path)
+        base_vars = {name for _, name in _required_environ_reads(base_src)} if base_src else set()
+
+        primary_template = templates[0]
+        reported: set[str] = set()
+        for line, name in _required_environ_reads(source):
+            if (
+                not ctx.is_new_line(m, line)
+                or name in base_vars
+                or name in documented
+                or name in reported
+                or _is_system_env_var(name)
+            ):
+                continue
+            reported.add(name)
+            yield finding(
+                "WC304",
+                Severity.WARNING,
+                m,
+                line,
+                f"new environment variable `{name}` is read via `os.environ[{name!r}]`, "
+                f"but is missing from `{primary_template}`",
+                f"Add `{name}=` to `{primary_template}`, or use `os.environ.get({name!r})` if it is optional.",
+                name,
+            )
+
+
 def co_change_missed(ctx: CheckContext) -> Iterator[Finding]:
-    """WC304: files that history says change together, changed apart."""
+    """WC304: files that history says change together, changed apart, or new env vars missing from `.env.example`."""
     if not ctx.changes.changed_files:
         return
+    yield from _missing_env_example_vars(ctx)
     history = ctx.history
     if history is None:
         return

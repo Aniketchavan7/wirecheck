@@ -325,6 +325,94 @@ def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
     assert not findings_for(short.check(), "WC304")
 
 
+@pytest.mark.parametrize("template_name", [".env.example", ".env.sample", ".env.template"])
+def test_wc304_new_env_var_missing_from_env_template(tmp_path, template_name):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                template_name: "DATABASE_URL=postgres://localhost/app\n",
+                "app/__init__.py": "",
+                "app/billing.py": "import os\n\ndef db_url():\n    return os.environ['DATABASE_URL']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/billing.py": (
+                "import os\n\n"
+                "def db_url():\n"
+                "    return os.environ['DATABASE_URL']\n\n"
+                "def stripe_key():\n"
+                "    return os.environ['STRIPE_KEY']\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC304")
+    assert f.path == "app/billing.py"
+    assert f.line == 7
+    assert f.symbol == "STRIPE_KEY"
+    assert "STRIPE_KEY" in f.message and template_name in f.message
+    assert template_name in f.hint
+
+
+def test_wc304_detects_from_os_import_environ(tmp_path):
+    repo = Repo(tmp_path).write({".env.example": "APP_ENV=dev\n", "app/__init__.py": "", "app/cfg.py": ""}).commit()
+    repo.write({"app/cfg.py": "from os import environ as env\n\nSECRET = env['API_SECRET']\n"})
+    (f,) = findings_for(repo.check(), "WC304")
+    assert f.symbol == "API_SECRET" and f.line == 3
+
+
+def test_wc304_env_var_near_misses_stay_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                ".env.example": "DATABASE_URL=postgres://localhost/app\nexport REDIS_URL=redis://localhost\n# OPTIONAL_TOKEN=\n",
+                "app/__init__.py": "",
+                "app/cfg.py": "import os\n\nLEGACY = os.environ['LEGACY_UNDOCUMENTED']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/cfg.py": (
+                "import os\n\n"
+                "LEGACY = os.environ['LEGACY_UNDOCUMENTED']\n"
+                "DB = os.environ['DATABASE_URL']\n"
+                "REDIS = os.environ['REDIS_URL']\n"
+                "OPT = os.environ['OPTIONAL_TOKEN']\n"
+                "SOFT1 = os.environ.get('MISSING_SOFT')\n"
+                "SOFT2 = os.getenv('MISSING_GETENV')\n"
+                "HOME = os.environ['HOME']\n"
+                "PATH = os.environ['PATH']\n"
+                "CI = os.environ['CI']\n"
+                "GH = os.environ['GITHUB_ACTIONS']\n"
+                "if 'GUARDED_KEY' in os.environ:\n"
+                "    G1 = os.environ['GUARDED_KEY']\n"
+                "G2 = os.environ['INLINE_GUARD'] if 'INLINE_GUARD' in os.environ else ''\n"
+                "try:\n"
+                "    G3 = os.environ['TRY_GUARD']\n"
+                "except KeyError:\n"
+                "    G3 = ''\n"
+                "os.environ['WRITTEN_KEY'] = '1'\n"
+                "del os.environ['WRITTEN_KEY']\n"
+                "def dyn(name):\n"
+                "    return os.environ[name]\n"
+            ),
+            "tests/test_cfg.py": "import os\n\ndef test_env():\n    return os.environ['TEST_ONLY_SECRET']\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_silent_without_env_template_file(repo):
+    repo.write({"app/core.py": "import os\n\nKEY = os.environ['STRIPE_KEY']\n"})
+    assert not findings_for(repo.check(), "WC304")
+
+
 # WC305 ------------------------------------------------------------------------------
 def test_wc305_new_method_never_called(repo):
     repo.write(
