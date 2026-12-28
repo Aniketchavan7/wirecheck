@@ -379,6 +379,7 @@ def test_wc304_env_var_near_misses_stay_silent(tmp_path):
     repo.write(
         {
             "app/cfg.py": (
+                "import contextlib\n"
                 "import os\n\n"
                 "LEGACY = os.environ['LEGACY_UNDOCUMENTED']\n"
                 "DB = os.environ['DATABASE_URL']\n"
@@ -393,10 +394,23 @@ def test_wc304_env_var_near_misses_stay_silent(tmp_path):
                 "if 'GUARDED_KEY' in os.environ:\n"
                 "    G1 = os.environ['GUARDED_KEY']\n"
                 "G2 = os.environ['INLINE_GUARD'] if 'INLINE_GUARD' in os.environ else ''\n"
+                "OK = 'AND_GUARD' in os.environ and os.environ['AND_GUARD']\n"
+                "if os.environ.get('GET_GUARD'):\n"
+                "    G_GET = os.environ['GET_GUARD']\n"
+                "with contextlib.suppress(KeyError):\n"
+                "    G_SUPPRESS = os.environ['SUPPRESS_GUARD']\n"
+                "def early_return():\n"
+                "    if 'EARLY_GUARD' not in os.environ:\n"
+                "        return None\n"
+                "    return os.environ['EARLY_GUARD']\n"
                 "try:\n"
                 "    G3 = os.environ['TRY_GUARD']\n"
                 "except KeyError:\n"
                 "    G3 = ''\n"
+                "os.environ['MODE'] = 'x'\n"
+                "MODE = os.environ['MODE']\n"
+                "os.environ.setdefault('MODE2', 'y')\n"
+                "MODE2 = os.environ['MODE2']\n"
                 "os.environ['WRITTEN_KEY'] = '1'\n"
                 "del os.environ['WRITTEN_KEY']\n"
                 "def dyn(name):\n"
@@ -405,6 +419,16 @@ def test_wc304_env_var_near_misses_stay_silent(tmp_path):
             "tests/test_cfg.py": "import os\n\ndef test_env():\n    return os.environ['TEST_ONLY_SECRET']\n",
         }
     )
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_env_template_with_utf8_bom(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write({".env.example": "\ufeffFIRST_KEY=abc\nSECOND_KEY=xyz\n", "app/__init__.py": "", "app/cfg.py": ""})
+        .commit()
+    )
+    repo.write({"app/cfg.py": "import os\n\nKEY = os.environ['FIRST_KEY']\n"})
     assert not findings_for(repo.check(), "WC304")
 
 

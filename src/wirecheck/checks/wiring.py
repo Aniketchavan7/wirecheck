@@ -287,7 +287,6 @@ _SYSTEM_ENV_VARS = frozenset(
         "PATHEXT",
         "PROGRAMFILES",
         "PWD",
-        "PYTEST_CURRENT_TEST",
         "PYTHONDONTWRITEBYTECODE",
         "PYTHONHOME",
         "PYTHONIOENCODING",
@@ -351,15 +350,18 @@ def _is_system_env_var(name: str) -> bool:
     return name in _SYSTEM_ENV_VARS or name.startswith(_SYSTEM_ENV_PREFIXES)
 
 
-def _read_text(ctx: CheckContext, rel: str) -> str | None:
+def _read_text(ctx: CheckContext, rel: str, *, encoding: str = "utf-8") -> str | None:
     idx = ctx.index
     try:
         if idx.staged_tree is not None:
-            return idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel)
+            text = idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel)
+            if text is not None and encoding == "utf-8-sig":
+                return text.lstrip("\ufeff")
+            return text
         path = idx.root / rel
         if path.stat().st_size > idx.config.max_file_bytes:
             return None
-        return path.read_text(encoding="utf-8", errors="replace")
+        return path.read_text(encoding=encoding, errors="replace")
     except OSError:
         return None
 
@@ -388,17 +390,18 @@ def _env_templates_for(ctx: CheckContext, rel: str) -> list[str]:
 
 def _parse_env_template(text: str) -> set[str]:
     names: set[str] = set()
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         match = _ENV_DECL_RE.match(line)
         if match:
             names.add(match.group(1))
     return names
 
 
-def _environ_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
-    """Return (os module aliases, direct `os.environ` aliases) imported in `tree`."""
+def _environ_bindings(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
+    """Return (os module aliases, `os.environ` aliases, `os.getenv` aliases) imported in `tree`."""
     os_aliases: set[str] = set()
     environ_aliases: set[str] = set()
+    getenv_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -408,7 +411,9 @@ def _environ_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
             for alias in node.names:
                 if alias.name == "environ":
                     environ_aliases.add(alias.asname or "environ")
-    return os_aliases, environ_aliases
+                elif alias.name == "getenv":
+                    getenv_aliases.add(alias.asname or "getenv")
+    return os_aliases, environ_aliases, getenv_aliases
 
 
 def _is_environ_expr(node: ast.AST, os_aliases: set[str], environ_aliases: set[str]) -> bool:
@@ -422,34 +427,9 @@ def _is_environ_expr(node: ast.AST, os_aliases: set[str], environ_aliases: set[s
     )
 
 
-def _guarded_env_keys(test: ast.AST, os_aliases: set[str], environ_aliases: set[str]) -> set[str]:
-    """Env var names proven present by a truthy `test` such as `"X" in os.environ`."""
-    keys: set[str] = set()
-    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In):
-        if (
-            isinstance(test.left, ast.Constant)
-            and isinstance(test.left.value, str)
-            and _is_environ_expr(test.comparators[0], os_aliases, environ_aliases)
-        ):
-            keys.add(test.left.value)
-    elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
-        for val in test.values:
-            keys.update(_guarded_env_keys(val, os_aliases, environ_aliases))
-    return keys
-
-
-def _negated_env_keys(test: ast.AST, os_aliases: set[str], environ_aliases: set[str]) -> set[str]:
-    """Env var names proven present in the `else` branch of `"X" not in os.environ`."""
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.NotIn)
-        and isinstance(test.left, ast.Constant)
-        and isinstance(test.left.value, str)
-        and _is_environ_expr(test.comparators[0], os_aliases, environ_aliases)
-    ):
-        return {test.left.value}
-    return set()
+def _is_keyerror_name(node: ast.AST) -> bool:
+    name = node.id if isinstance(node, ast.Name) else (node.attr if isinstance(node, ast.Attribute) else "")
+    return name in ("KeyError", "LookupError", "Exception", "BaseException")
 
 
 def _catches_key_error(handlers: list[ast.ExceptHandler]) -> bool:
@@ -457,11 +437,77 @@ def _catches_key_error(handlers: list[ast.ExceptHandler]) -> bool:
         if h.type is None:
             return True
         targets = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
-        for t in targets:
-            name = t.id if isinstance(t, ast.Name) else (t.attr if isinstance(t, ast.Attribute) else "")
-            if name in ("KeyError", "LookupError", "Exception", "BaseException"):
-                return True
+        if any(_is_keyerror_name(t) for t in targets):
+            return True
     return False
+
+
+def _suppresses_key_error(items: list[ast.withitem]) -> bool:
+    for item in items:
+        expr = item.context_expr
+        if not isinstance(expr, ast.Call):
+            continue
+        func = expr.func
+        func_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+        if func_name == "suppress" and any(_is_keyerror_name(arg) for arg in expr.args):
+            return True
+    return False
+
+
+def _const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
+        return node.value
+    return None
+
+
+def _module_guarded_or_set_env_vars(
+    tree: ast.AST,
+    os_aliases: set[str],
+    environ_aliases: set[str],
+    getenv_aliases: set[str],
+) -> set[str]:
+    """Env var names that the module itself sets, tests with `in`/`not in`, or reads via `.get`/`getenv`."""
+    safe: set[str] = set()
+    for node in ast.walk(tree):
+        # os.environ["X"] = ...
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Store)
+            and _is_environ_expr(node.value, os_aliases, environ_aliases)
+        ):
+            key = _const_str(node.slice)
+            if key:
+                safe.add(key)
+        # "X" in os.environ / "X" not in os.environ
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            key = _const_str(node.left)
+            if key and _is_environ_expr(node.comparators[0], os_aliases, environ_aliases):
+                safe.add(key)
+        # os.environ.get("X"), os.environ.setdefault("X", ...), os.getenv("X"), os.putenv("X", ...)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if (
+                (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in ("get", "setdefault")
+                    and _is_environ_expr(func.value, os_aliases, environ_aliases)
+                    and node.args
+                )
+                or (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in ("getenv", "putenv")
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in os_aliases
+                    and node.args
+                )
+                or isinstance(func, ast.Name)
+                and func.id in getenv_aliases
+                and node.args
+            ):
+                key = _const_str(node.args[0])
+                if key:
+                    safe.add(key)
+    return safe
 
 
 def _required_environ_reads(source: str) -> list[tuple[int, str]]:
@@ -470,58 +516,48 @@ def _required_environ_reads(source: str) -> list[tuple[int, str]]:
         tree = ast.parse(source)
     except SyntaxError:
         return []
-    os_aliases, environ_aliases = _environ_bindings(tree)
+    os_aliases, environ_aliases, getenv_aliases = _environ_bindings(tree)
     if not os_aliases and not environ_aliases:
         return []
 
+    safe_in_module = _module_guarded_or_set_env_vars(tree, os_aliases, environ_aliases, getenv_aliases)
     found: list[tuple[int, str]] = []
 
-    def visit(node: ast.AST, guarded: frozenset[str], in_keyerror_try: bool) -> None:
+    def visit(node: ast.AST, in_keyerror_guard: bool) -> None:
         if isinstance(node, ast.Try):
-            catches = in_keyerror_try or _catches_key_error(node.handlers)
+            catches = in_keyerror_guard or _catches_key_error(node.handlers)
             for stmt in node.body:
-                visit(stmt, guarded, catches)
+                visit(stmt, catches)
             for handler in node.handlers:
-                visit(handler, guarded, in_keyerror_try)
+                visit(handler, in_keyerror_guard)
             for stmt in node.orelse:
-                visit(stmt, guarded, in_keyerror_try)
+                visit(stmt, in_keyerror_guard)
             for stmt in node.finalbody:
-                visit(stmt, guarded, in_keyerror_try)
+                visit(stmt, in_keyerror_guard)
             return
 
-        if isinstance(node, ast.If):
-            visit(node.test, guarded, in_keyerror_try)
-            body_guarded = guarded | _guarded_env_keys(node.test, os_aliases, environ_aliases)
-            else_guarded = guarded | _negated_env_keys(node.test, os_aliases, environ_aliases)
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            suppressed = in_keyerror_guard or _suppresses_key_error(node.items)
+            for item in node.items:
+                visit(item, in_keyerror_guard)
             for stmt in node.body:
-                visit(stmt, body_guarded, in_keyerror_try)
-            for stmt in node.orelse:
-                visit(stmt, else_guarded, in_keyerror_try)
-            return
-
-        if isinstance(node, ast.IfExp):
-            visit(node.test, guarded, in_keyerror_try)
-            visit(node.body, guarded | _guarded_env_keys(node.test, os_aliases, environ_aliases), in_keyerror_try)
-            visit(node.orelse, guarded | _negated_env_keys(node.test, os_aliases, environ_aliases), in_keyerror_try)
+                visit(stmt, suppressed)
             return
 
         if (
             isinstance(node, ast.Subscript)
             and isinstance(node.ctx, ast.Load)
             and _is_environ_expr(node.value, os_aliases, environ_aliases)
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-            and node.slice.value
         ):
-            name = node.slice.value
-            if not in_keyerror_try and name not in guarded:
+            name = _const_str(node.slice)
+            if name and not in_keyerror_guard and name not in safe_in_module:
                 found.append((node.lineno, name))
             return
 
         for child in ast.iter_child_nodes(node):
-            visit(child, guarded, in_keyerror_try)
+            visit(child, in_keyerror_guard)
 
-    visit(tree, frozenset(), False)
+    visit(tree, False)
     return found
 
 
@@ -541,7 +577,7 @@ def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
         documented: set[str] = set()
         for rel in templates:
             if rel not in template_vars_cache:
-                text = _read_text(ctx, rel) or ""
+                text = _read_text(ctx, rel, encoding="utf-8-sig") or ""
                 template_vars_cache[rel] = _parse_env_template(text)
             documented.update(template_vars_cache[rel])
 
