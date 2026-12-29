@@ -432,6 +432,46 @@ def test_wc304_env_template_with_utf8_bom(tmp_path):
     assert not findings_for(repo.check(), "WC304")
 
 
+def test_wc304_silent_when_set_via_update_or_ior(tmp_path):
+    repo = Repo(tmp_path).write({".env.example": "APP_ENV=dev\n", "app/__init__.py": "", "app/cfg.py": ""}).commit()
+    repo.write(
+        {
+            "app/cfg.py": (
+                "import os\n\n"
+                "os.environ.update({'UPD_DICT': '1'})\n"
+                "A = os.environ['UPD_DICT']\n"
+                "os.environ.update(UPD_KW='2')\n"
+                "B = os.environ['UPD_KW']\n"
+                "os.environ |= {'IOR_KEY': '3'}\n"
+                "C = os.environ['IOR_KEY']\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_silent_when_env_read_moved_across_files(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                ".env.example": "APP_ENV=dev\n",
+                "app/__init__.py": "",
+                "app/old.py": "import os\n\nLEGACY = os.environ['MOVED_KEY']\n",
+                "app/new.py": "import os\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/old.py": "import os\n",
+            "app/new.py": "import os\n\nLEGACY = os.environ['MOVED_KEY']\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC304")
+
+
 def test_wc304_silent_without_env_template_file(repo):
     repo.write({"app/core.py": "import os\n\nKEY = os.environ['STRIPE_KEY']\n"})
     assert not findings_for(repo.check(), "WC304")

@@ -460,6 +460,23 @@ def _const_str(node: ast.AST) -> str | None:
     return None
 
 
+def _dict_const_keys(node: ast.AST) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(node, ast.Dict):
+        for k in node.keys:
+            if k is not None:
+                name = _const_str(k)
+                if name:
+                    keys.add(name)
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        for elt in node.elts:
+            if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == 2:
+                name = _const_str(elt.elts[0])
+                if name:
+                    keys.add(name)
+    return keys
+
+
 def _module_guarded_or_set_env_vars(
     tree: ast.AST,
     os_aliases: set[str],
@@ -478,15 +495,32 @@ def _module_guarded_or_set_env_vars(
             key = _const_str(node.slice)
             if key:
                 safe.add(key)
+        # os.environ |= {"X": ...}
+        elif (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.op, ast.BitOr)
+            and _is_environ_expr(node.target, os_aliases, environ_aliases)
+        ):
+            safe.update(_dict_const_keys(node.value))
         # "X" in os.environ / "X" not in os.environ
         elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
             key = _const_str(node.left)
             if key and _is_environ_expr(node.comparators[0], os_aliases, environ_aliases):
                 safe.add(key)
-        # os.environ.get("X"), os.environ.setdefault("X", ...), os.getenv("X"), os.putenv("X", ...)
+        # os.environ.get("X"), os.environ.setdefault("X", ...), os.environ.update(...), os.getenv("X"), os.putenv("X", ...)
         elif isinstance(node, ast.Call):
             func = node.func
             if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "update"
+                and _is_environ_expr(func.value, os_aliases, environ_aliases)
+            ):
+                if node.args:
+                    safe.update(_dict_const_keys(node.args[0]))
+                for kw in node.keywords:
+                    if kw.arg:
+                        safe.add(kw.arg)
+            elif (
                 (
                     isinstance(func, ast.Attribute)
                     and func.attr in ("get", "setdefault")
@@ -564,6 +598,11 @@ def _required_environ_reads(source: str) -> list[tuple[int, str]]:
 def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
     """WC304: a new `os.environ["X"]` lookup missing from `.env.example` / `.env.sample` / `.env.template`."""
     template_vars_cache: dict[str, set[str]] = {}
+    base_vars: set[str] = set()
+    for rel, base_src in ctx.changes.base_sources.items():
+        if rel.endswith(".py") and base_src:
+            base_vars.update(name for _, name in _required_environ_reads(base_src))
+
     for m in ctx.changed_modules():
         if m.is_test:
             continue
@@ -580,9 +619,6 @@ def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
                 text = _read_text(ctx, rel, encoding="utf-8-sig") or ""
                 template_vars_cache[rel] = _parse_env_template(text)
             documented.update(template_vars_cache[rel])
-
-        base_src = ctx.changes.base_sources.get(m.path)
-        base_vars = {name for _, name in _required_environ_reads(base_src)} if base_src else set()
 
         primary_template = templates[0]
         reported: set[str] = set()
